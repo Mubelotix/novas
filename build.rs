@@ -170,6 +170,7 @@ fn generate_bindings(source_dir: &Path, out_dir: &Path, host_target: &str) -> Re
 		.clang_arg(include_arg)
 		.clang_arg(target_arg)
 		.clang_arg("-fparse-all-comments")
+		.use_core()
 		.allowlist_file(".*novas\\.h")
 		.allowlist_file(".*novascon\\.h")
 		.allowlist_file(".*solarsystem\\.h")
@@ -498,16 +499,16 @@ fn is_primitive_scalar(ty: &str) -> bool {
 			| "u64"
 			| "isize"
 			| "usize"
-			| "::std::os::raw::c_char"
-			| "::std::os::raw::c_uchar"
-			| "::std::os::raw::c_short"
-			| "::std::os::raw::c_ushort"
-			| "::std::os::raw::c_int"
-			| "::std::os::raw::c_uint"
-			| "::std::os::raw::c_long"
-			| "::std::os::raw::c_ulong"
-			| "::std::os::raw::c_float"
-			| "::std::os::raw::c_double"
+			| "::core::ffi::c_char"
+			| "::core::ffi::c_uchar"
+			| "::core::ffi::c_short"
+			| "::core::ffi::c_ushort"
+			| "::core::ffi::c_int"
+			| "::core::ffi::c_uint"
+			| "::core::ffi::c_long"
+			| "::core::ffi::c_ulong"
+			| "::core::ffi::c_float"
+			| "::core::ffi::c_double"
 	)
 }
 
@@ -524,14 +525,14 @@ fn is_integer_scalar(ty: &str) -> bool {
 			| "u64"
 			| "isize"
 			| "usize"
-			| "::std::os::raw::c_char"
-			| "::std::os::raw::c_uchar"
-			| "::std::os::raw::c_short"
-			| "::std::os::raw::c_ushort"
-			| "::std::os::raw::c_int"
-			| "::std::os::raw::c_uint"
-			| "::std::os::raw::c_long"
-			| "::std::os::raw::c_ulong"
+			| "::core::ffi::c_char"
+			| "::core::ffi::c_uchar"
+			| "::core::ffi::c_short"
+			| "::core::ffi::c_ushort"
+			| "::core::ffi::c_int"
+			| "::core::ffi::c_uint"
+			| "::core::ffi::c_long"
+			| "::core::ffi::c_ulong"
 	)
 }
 
@@ -553,7 +554,7 @@ fn should_convert_non_scalar_ptr(sig: &FunctionSig, index: usize) -> bool {
 		return false;
 	};
 
-	if is_primitive_scalar(pointee) || pointee == "::std::os::raw::c_void" {
+	if is_primitive_scalar(pointee) || pointee == "::core::ffi::c_void" {
 		return false;
 	}
 
