@@ -34,6 +34,37 @@ jobs:
       - name: Run native parity test
         run: cargo test --test parity_against_c
 
+  bare-metal:
+    name: Bare-metal build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Pull Git LFS objects
+        run: git lfs pull
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+
+      # The C library (newlib) is a recommended package. The build does not need it.
+      - name: Install C cross compiler
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-arm-none-eabi
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build for a no_std target
+        run: cargo build --target thumbv7em-none-eabihf
+
+      - name: Build for a no_std target without embedded files
+        run: cargo build --target thumbv7em-none-eabihf --no-default-features
+
   wasm:
     name: Wasm tests
     runs-on: ubuntu-latest
