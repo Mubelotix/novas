@@ -5,9 +5,11 @@
 #![allow(non_upper_case_globals)]
 #![allow(clippy::all)]
 
-// Only the C runtime shims of wasm32-unknown-unknown use alloc and std.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+// The C runtime shims allocate memory.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "none"))]
 extern crate alloc;
+
+// The virtual file registry of wasm32-unknown-unknown uses std collections and locks.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 extern crate std;
 
@@ -38,6 +40,10 @@ pub const NOVAS_ARCHIVE_PATH: &str = NOVAS_SOURCE_PATH;
 /// When NOVAS C code calls `fopen` on this target, lookups are resolved from
 /// the registered virtual file table. On non-wasm targets this function is a
 /// no-op because NOVAS uses the host file system directly.
+///
+/// On bare-metal targets (`target_os = "none"`) this function is a no-op too.
+/// The only file available there is `cio_ra.bin`, when the `embedded-cio-ra`
+/// feature is enabled.
 pub fn register_virtual_file(name: &str, bytes: &[u8]) {
 	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 	c_runtime_shims::register_virtual_file(name, bytes);
@@ -46,15 +52,18 @@ pub fn register_virtual_file(name: &str, bytes: &[u8]) {
 	let _ = (name, bytes);
 }
 
-/// C library functions that NOVAS calls, for wasm32-unknown-unknown, which has
-/// no C library.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+/// C library functions that NOVAS calls, for targets without a C library:
+/// wasm32-unknown-unknown and bare-metal targets (`target_os = "none"`).
+///
+/// Inside this module, `target_os = "unknown"` identifies wasm32-unknown-unknown.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "none"))]
 mod c_runtime_shims {
 	use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 	use alloc::boxed::Box;
 	use alloc::string::String;
 	use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 	use core::ptr;
+	#[cfg(target_os = "unknown")]
 	use std::{
 		borrow::Cow,
 		collections::HashMap,
@@ -62,8 +71,38 @@ mod c_runtime_shims {
 		vec::Vec,
 	};
 
+	/// Gives the symbol name of a C function.
+	///
+	/// On wasm32-unknown-unknown the C code is compiled against the Emscripten
+	/// headers, thus the functions keep their standard names.
+	#[cfg(target_os = "unknown")]
+	macro_rules! c_symbol {
+		($name:literal) => {
+			$name
+		};
+	}
+
+	/// Gives the symbol name of a C function.
+	///
+	/// On bare-metal targets the headers in `freestanding/` add the `novas_`
+	/// prefix. The prefix prevents a collision with the C library of a firmware.
+	#[cfg(target_os = "none")]
+	macro_rules! c_symbol {
+		($name:literal) => {
+			concat!("novas_", $name)
+		};
+	}
+
+	/// Content of a virtual file.
+	#[cfg(target_os = "unknown")]
+	type FileData = Vec<u8>;
+
+	/// Content of a virtual file.
+	#[cfg(target_os = "none")]
+	type FileData = &'static [u8];
+
 	struct VirtualFile {
-		data: Vec<u8>,
+		data: FileData,
 		position: usize,
 	}
 
@@ -74,6 +113,7 @@ mod c_runtime_shims {
 	/// The header contains the size of the allocation, which `free` needs.
 	const MALLOC_HEADER_SIZE: usize = MALLOC_ALIGNMENT;
 
+	#[cfg(target_os = "unknown")]
 	fn virtual_files() -> &'static Mutex<HashMap<String, Vec<u8>>> {
 		static FILES: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 		FILES.get_or_init(|| {
@@ -96,6 +136,7 @@ mod c_runtime_shims {
 		})
 	}
 
+	#[cfg(target_os = "unknown")]
 	pub(super) fn register_virtual_file(name: &str, bytes: &[u8]) {
 		let key = normalize_path(name).into_owned();
 		virtual_files()
@@ -104,6 +145,7 @@ mod c_runtime_shims {
 			.insert(key, bytes.to_vec());
 	}
 
+	#[cfg(target_os = "unknown")]
 	fn normalize_path(path: &str) -> Cow<'_, str> {
 		if path.contains('\\') {
 			Cow::Owned(path.replace('\\', "/"))
@@ -112,7 +154,8 @@ mod c_runtime_shims {
 		}
 	}
 
-	fn lookup_virtual_file(path: &str) -> Option<Vec<u8>> {
+	#[cfg(target_os = "unknown")]
+	fn lookup_virtual_file(path: &str) -> Option<FileData> {
 		let normalized = normalize_path(path);
 		let filename = normalized.rsplit('/').next().unwrap_or(normalized.as_ref());
 
@@ -126,6 +169,21 @@ mod c_runtime_shims {
 			.cloned()
 	}
 
+	/// Finds a virtual file on a bare-metal target.
+	///
+	/// `core` has no lock, thus there is no registry. The only virtual file is
+	/// the embedded `cio_ra.bin`.
+	#[cfg(target_os = "none")]
+	fn lookup_virtual_file(path: &str) -> Option<FileData> {
+		#[cfg(feature = "embedded-cio-ra")]
+		if path.rsplit(['/', '\\']).next() == Some("cio_ra.bin") {
+			return Some(include_bytes!(env!("NOVAS_CIO_RA_BIN_PATH")));
+		}
+
+		let _ = path;
+		None
+	}
+
 	fn c_string(ptr: *const c_char) -> Option<String> {
 		if ptr.is_null() {
 			return None;
@@ -136,7 +194,7 @@ mod c_runtime_shims {
 		Some(string)
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("malloc")]
 	pub extern "C" fn malloc(size: usize) -> *mut c_void {
 		if size == 0 {
 			return ptr::null_mut();
@@ -162,7 +220,7 @@ mod c_runtime_shims {
 		}
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("calloc")]
 	pub extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
 		let Some(total) = nmemb.checked_mul(size) else {
 			return ptr::null_mut();
@@ -170,7 +228,7 @@ mod c_runtime_shims {
 		malloc(total)
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("free")]
 	pub extern "C" fn free(ptr: *mut c_void) {
 		if ptr.is_null() {
 			return;
@@ -185,7 +243,7 @@ mod c_runtime_shims {
 		}
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("strcpy")]
 	pub extern "C" fn strcpy(destination: *mut c_char, source: *const c_char) -> *mut c_char {
 		if destination.is_null() || source.is_null() {
 			return destination;
@@ -206,7 +264,7 @@ mod c_runtime_shims {
 		destination
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("toupper")]
 	pub extern "C" fn toupper(character: c_int) -> c_int {
 		if (b'a' as c_int..=b'z' as c_int).contains(&character) {
 			character - ((b'a' - b'A') as c_int)
@@ -215,7 +273,7 @@ mod c_runtime_shims {
 		}
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("fopen")]
 	pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
 		let Some(path) = c_string(path) else {
 			return ptr::null_mut();
@@ -236,7 +294,7 @@ mod c_runtime_shims {
 		Box::into_raw(file) as *mut c_void
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("fclose")]
 	pub extern "C" fn fclose(stream: *mut c_void) -> c_int {
 		if stream.is_null() {
 			return -1;
@@ -250,7 +308,7 @@ mod c_runtime_shims {
 		0
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("fread")]
 	pub extern "C" fn fread(
 		ptr: *mut c_void,
 		size: usize,
@@ -285,7 +343,7 @@ mod c_runtime_shims {
 		to_read / size
 	}
 
-	#[no_mangle]
+	#[export_name = c_symbol!("fseek")]
 	pub extern "C" fn fseek(stream: *mut c_void, offset: c_long, whence: c_int) -> c_int {
 		if stream.is_null() {
 			return -1;
