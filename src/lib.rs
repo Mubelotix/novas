@@ -1,8 +1,15 @@
 #![doc = include_str!("../README.md")]
+#![no_std]
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 #![allow(clippy::all)]
+
+// Only the C runtime shims of wasm32-unknown-unknown use alloc and std.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+extern crate alloc;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+extern crate std;
 
 pub mod sys {
 	#![allow(non_camel_case_types)]
@@ -33,30 +40,39 @@ pub const NOVAS_ARCHIVE_PATH: &str = NOVAS_SOURCE_PATH;
 /// no-op because NOVAS uses the host file system directly.
 pub fn register_virtual_file(name: &str, bytes: &[u8]) {
 	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-	wasm_c_runtime_shims::register_virtual_file(name, bytes);
+	c_runtime_shims::register_virtual_file(name, bytes);
 
 	#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 	let _ = (name, bytes);
 }
 
+/// C library functions that NOVAS calls, for wasm32-unknown-unknown, which has
+/// no C library.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-mod wasm_c_runtime_shims {
-	use core::ffi::{c_char, c_int, c_long, c_void};
-	use std::borrow::Cow;
-	use std::collections::HashMap;
-	use std::ffi::CStr;
-	use std::ptr;
-	use std::sync::{Mutex, OnceLock};
+mod c_runtime_shims {
+	use alloc::alloc::{alloc_zeroed, dealloc, Layout};
+	use alloc::boxed::Box;
+	use alloc::string::String;
+	use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+	use core::ptr;
+	use std::{
+		borrow::Cow,
+		collections::HashMap,
+		sync::{Mutex, OnceLock},
+		vec::Vec,
+	};
 
 	struct VirtualFile {
 		data: Vec<u8>,
 		position: usize,
 	}
 
-	fn allocations() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
-		static ALLOCATIONS: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
-		ALLOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
-	}
+	/// Alignment of the memory that `malloc` returns. It is sufficient for all C types.
+	const MALLOC_ALIGNMENT: usize = 16;
+
+	/// Size of the header that `malloc` puts before the memory that it returns.
+	/// The header contains the size of the allocation, which `free` needs.
+	const MALLOC_HEADER_SIZE: usize = MALLOC_ALIGNMENT;
 
 	fn virtual_files() -> &'static Mutex<HashMap<String, Vec<u8>>> {
 		static FILES: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
@@ -66,8 +82,8 @@ mod wasm_c_runtime_shims {
 				{
 					let mut files = HashMap::new();
 					let cio_bin = include_bytes!(env!("NOVAS_CIO_RA_BIN_PATH")).to_vec();
-					files.insert("cio_ra.bin".to_string(), cio_bin.clone());
-					files.insert("./cio_ra.bin".to_string(), cio_bin);
+					files.insert(String::from("cio_ra.bin"), cio_bin.clone());
+					files.insert(String::from("./cio_ra.bin"), cio_bin);
 					files
 				}
 
@@ -126,13 +142,24 @@ mod wasm_c_runtime_shims {
 			return ptr::null_mut();
 		}
 
-		let mut bytes = vec![0u8; size];
-		let ptr = bytes.as_mut_ptr();
-		allocations()
-			.lock()
-			.expect("malloc allocation registry poisoned")
-			.insert(ptr as usize, bytes);
-		ptr as *mut c_void
+		let Some(layout) = size
+			.checked_add(MALLOC_HEADER_SIZE)
+			.and_then(|total| Layout::from_size_align(total, MALLOC_ALIGNMENT).ok())
+		else {
+			return ptr::null_mut();
+		};
+
+		// SAFETY: the size of `layout` is not zero.
+		let header = unsafe { alloc_zeroed(layout) };
+		if header.is_null() {
+			return ptr::null_mut();
+		}
+
+		// SAFETY: the allocation is aligned for `usize` and is larger than the header.
+		unsafe {
+			header.cast::<usize>().write(layout.size());
+			header.add(MALLOC_HEADER_SIZE).cast()
+		}
 	}
 
 	#[no_mangle]
@@ -149,10 +176,13 @@ mod wasm_c_runtime_shims {
 			return;
 		}
 
-		let _ = allocations()
-			.lock()
-			.expect("free allocation registry poisoned")
-			.remove(&(ptr as usize));
+		// SAFETY: `ptr` was returned by `malloc`, thus the header is before it
+		// and contains the size that was used for the allocation.
+		unsafe {
+			let header = ptr.cast::<u8>().sub(MALLOC_HEADER_SIZE);
+			let size = header.cast::<usize>().read();
+			dealloc(header, Layout::from_size_align_unchecked(size, MALLOC_ALIGNMENT));
+		}
 	}
 
 	#[no_mangle]
