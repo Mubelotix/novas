@@ -8,6 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 const NOVAS_EXTRACTED_DIR: &str = "novasc3.1";
 const NOVAS_UPSTREAM_VERSION: &str = "3.1";
 const EMSDK_DEFAULT_VERSION: &str = "5.0.6";
+/// Directory of the C library headers for bare-metal targets (`target_os = "none"`).
+const BARE_METAL_INCLUDE_DIR: &str = "freestanding";
 
 struct EmscriptenToolchain {
 	emsdk_root: Option<PathBuf>,
@@ -17,6 +19,7 @@ struct EmscriptenToolchain {
 
 fn main() -> Result<(), Box<dyn Error>> {
 	println!("cargo:rerun-if-changed=build.rs");
+	println!("cargo:rerun-if-changed={BARE_METAL_INCLUDE_DIR}");
 	println!("cargo:rerun-if-env-changed=NOVAS_EMSDK_VERSION");
 
 	let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
@@ -39,9 +42,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 	}
 
 	apply_compatibility_patches(&source_dir)?;
-	let generate_embedded_cio = target_arch == "wasm32"
-		&& target_os == "unknown"
-		&& env::var_os("CARGO_FEATURE_EMBEDDED_CIO_RA").is_some();
+	// These targets have no file system. The crate embeds the file instead.
+	let has_virtual_files = (target_arch == "wasm32" && target_os == "unknown") || target_os == "none";
+	let generate_embedded_cio =
+		has_virtual_files && env::var_os("CARGO_FEATURE_EMBEDDED_CIO_RA").is_some();
 
 	let cio_ra_bin_path = if generate_embedded_cio {
 		Some(generate_cio_ra_bin(&source_dir, &out_dir)?)
@@ -76,7 +80,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 		target.as_str()
 	};
 
-	compile_c_library(&source_dir, c_target, emscripten_toolchain.as_ref());
+	let bare_metal_include_dir = (target_os == "none").then(|| manifest_dir.join(BARE_METAL_INCLUDE_DIR));
+	compile_c_library(
+		&source_dir,
+		c_target,
+		emscripten_toolchain.as_ref(),
+		bare_metal_include_dir.as_deref(),
+	)?;
 
 	println!("cargo:rustc-env=NOVAS_UPSTREAM_VERSION={NOVAS_UPSTREAM_VERSION}");
 	println!("cargo:rustc-env=NOVAS_SOURCE_PATH={}", source_dir.display());
@@ -144,15 +154,28 @@ fn generate_cio_ra_bin(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Box
 	let n_recs = i32::try_from(rows.len())
 		.map_err(|_| "CIO_RA.TXT row count does not fit into 32-bit long")?;
 
-	let mut bytes = Vec::with_capacity(3 * std::mem::size_of::<f64>() + std::mem::size_of::<i32>() + rows.len() * 2 * std::mem::size_of::<f64>());
-	bytes.extend_from_slice(&jd_first.to_le_bytes());
-	bytes.extend_from_slice(&jd_last.to_le_bytes());
-	bytes.extend_from_slice(&interval.to_le_bytes());
-	bytes.extend_from_slice(&n_recs.to_le_bytes());
+	// NOVAS reads the file with fread into `double` and `long` variables, thus
+	// the file must have the byte order and the `long` size of the target.
+	// `long` has 64 bits only on 64-bit targets (wasm32 and 32-bit bare-metal
+	// targets use 32 bits).
+	let big_endian = env::var("CARGO_CFG_TARGET_ENDIAN")? == "big";
+	let long_size = if env::var("CARGO_CFG_TARGET_POINTER_WIDTH")? == "64" { 8 } else { 4 };
+	let f64_bytes = |value: f64| if big_endian { value.to_be_bytes() } else { value.to_le_bytes() };
+	let n_recs_bytes = if big_endian {
+		i64::from(n_recs).to_be_bytes()[8 - long_size..].to_vec()
+	} else {
+		i64::from(n_recs).to_le_bytes()[..long_size].to_vec()
+	};
+
+	let mut bytes = Vec::with_capacity(3 * std::mem::size_of::<f64>() + long_size + rows.len() * 2 * std::mem::size_of::<f64>());
+	bytes.extend_from_slice(&f64_bytes(jd_first));
+	bytes.extend_from_slice(&f64_bytes(jd_last));
+	bytes.extend_from_slice(&f64_bytes(interval));
+	bytes.extend_from_slice(&n_recs_bytes);
 
 	for (jd, ra) in rows {
-		bytes.extend_from_slice(&jd.to_le_bytes());
-		bytes.extend_from_slice(&ra.to_le_bytes());
+		bytes.extend_from_slice(&f64_bytes(jd));
+		bytes.extend_from_slice(&f64_bytes(ra));
 	}
 
 	let out_path = out_dir.join("cio_ra.bin");
@@ -170,6 +193,7 @@ fn generate_bindings(source_dir: &Path, out_dir: &Path, host_target: &str) -> Re
 		.clang_arg(include_arg)
 		.clang_arg(target_arg)
 		.clang_arg("-fparse-all-comments")
+		.use_core()
 		.allowlist_file(".*novas\\.h")
 		.allowlist_file(".*novascon\\.h")
 		.allowlist_file(".*solarsystem\\.h")
@@ -498,16 +522,16 @@ fn is_primitive_scalar(ty: &str) -> bool {
 			| "u64"
 			| "isize"
 			| "usize"
-			| "::std::os::raw::c_char"
-			| "::std::os::raw::c_uchar"
-			| "::std::os::raw::c_short"
-			| "::std::os::raw::c_ushort"
-			| "::std::os::raw::c_int"
-			| "::std::os::raw::c_uint"
-			| "::std::os::raw::c_long"
-			| "::std::os::raw::c_ulong"
-			| "::std::os::raw::c_float"
-			| "::std::os::raw::c_double"
+			| "::core::ffi::c_char"
+			| "::core::ffi::c_uchar"
+			| "::core::ffi::c_short"
+			| "::core::ffi::c_ushort"
+			| "::core::ffi::c_int"
+			| "::core::ffi::c_uint"
+			| "::core::ffi::c_long"
+			| "::core::ffi::c_ulong"
+			| "::core::ffi::c_float"
+			| "::core::ffi::c_double"
 	)
 }
 
@@ -524,14 +548,14 @@ fn is_integer_scalar(ty: &str) -> bool {
 			| "u64"
 			| "isize"
 			| "usize"
-			| "::std::os::raw::c_char"
-			| "::std::os::raw::c_uchar"
-			| "::std::os::raw::c_short"
-			| "::std::os::raw::c_ushort"
-			| "::std::os::raw::c_int"
-			| "::std::os::raw::c_uint"
-			| "::std::os::raw::c_long"
-			| "::std::os::raw::c_ulong"
+			| "::core::ffi::c_char"
+			| "::core::ffi::c_uchar"
+			| "::core::ffi::c_short"
+			| "::core::ffi::c_ushort"
+			| "::core::ffi::c_int"
+			| "::core::ffi::c_uint"
+			| "::core::ffi::c_long"
+			| "::core::ffi::c_ulong"
 	)
 }
 
@@ -553,7 +577,7 @@ fn should_convert_non_scalar_ptr(sig: &FunctionSig, index: usize) -> bool {
 		return false;
 	};
 
-	if is_primitive_scalar(pointee) || pointee == "::std::os::raw::c_void" {
+	if is_primitive_scalar(pointee) || pointee == "::core::ffi::c_void" {
 		return false;
 	}
 
@@ -729,7 +753,12 @@ fn generate_passthrough_wrapper(sig: &FunctionSig) -> String {
 	body
 }
 
-fn compile_c_library(source_dir: &Path, target: &str, emscripten: Option<&EmscriptenToolchain>) {
+fn compile_c_library(
+	source_dir: &Path,
+	target: &str,
+	emscripten: Option<&EmscriptenToolchain>,
+	bare_metal_include_dir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
 	let c_files = ["novas.c", "novascon.c", "nutation.c", "solsys3.c", "readeph0.c"];
 
 	let mut build = cc::Build::new();
@@ -744,6 +773,12 @@ fn compile_c_library(source_dir: &Path, target: &str, emscripten: Option<&Emscri
 		}
 	}
 	build.target(target);
+	if let Some(include_dir) = bare_metal_include_dir {
+		// A bare-metal target has no C library. These headers declare the C
+		// library functions that NOVAS calls. They must come before the headers
+		// of a C library that the cross compiler can have.
+		build.include(include_dir);
+	}
 	build.include(source_dir);
 	build.warnings(false);
 	build.flag_if_supported("-std=c99");
@@ -752,7 +787,22 @@ fn compile_c_library(source_dir: &Path, target: &str, emscripten: Option<&Emscri
 		build.file(source_dir.join(file));
 	}
 
-	build.compile("novas_c31");
+	if bare_metal_include_dir.is_none() {
+		build.compile("novas_c31");
+		return Ok(());
+	}
+
+	// The error is printed on one line, thus the message has no line breaks.
+	let cc_variable = format!("CC_{}", target.replace('-', "_"));
+	build.try_compile("novas_c31").map_err(|error| {
+		format!(
+			"failed to compile NOVAS C for the bare-metal target '{target}': {error}. \
+			novas needs a C cross compiler for this target, but no C library. \
+			Set the {cc_variable} environment variable to select the compiler, \
+			for example {cc_variable}=clang."
+		)
+		.into()
+	})
 }
 
 fn setup_wasm_unknown_linking(emcc: &Path) -> Result<(), Box<dyn Error>> {

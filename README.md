@@ -41,6 +41,7 @@ This crate is designed to run everywhere, from high-performance native servers t
 
 - **Native Targets**: Full support for desktop and server environments.
 - **WebAssembly**: Fully compatible with `wasm32-unknown-unknown` and wasm-bindgen workflows.
+- **Bare Metal**: The crate is `no_std`. It builds for targets without an operating system, such as `thumbv7em-none-eabihf` and `riscv32imc-unknown-none-elf`.
 
 ### WASM-specific Virtual File System:
 
@@ -52,6 +53,25 @@ Certain NOVAS functions require binary data (e.g., `cio_ra.bin`). On WASM target
 novas = "0.1"
 
 # Slim WASM build without embedded files
+novas = { version = "0.1", default-features = false }
+```
+
+### `no_std` and Bare-Metal Targets:
+
+The crate does not use the Rust standard library, except on `wasm32-unknown-unknown`. On a bare-metal target (`target_os = "none"`), the algorithms are still the original NOVAS C code. Your project needs two things:
+
+- **A C cross compiler** for the target, for example `arm-none-eabi-gcc` or `clang`. The `CC_<target>` environment variable selects it (for example `CC_thumbv7em_none_eabihf=clang`). A C library is not necessary: the crate supplies the few C library functions that NOVAS calls.
+- **A global allocator** (`#[global_allocator]`). Some NOVAS functions allocate small buffers.
+
+Some details to know:
+
+- The mathematical functions (`sin`, `cos`, `atan2`, ...) come from the Rust compiler runtime, as on `wasm32-unknown-unknown`.
+- The `cio_ra.bin` file is embedded by default, as on WASM. It adds approximately 2.9 MB to the firmware. Disable default features to remove it. NOVAS then computes the CIO location without the file.
+- `register_virtual_file` has no effect on bare-metal targets.
+
+```toml
+[dependencies]
+# Bare-metal build without the embedded cio_ra.bin file
 novas = { version = "0.1", default-features = false }
 ```
 
