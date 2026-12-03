@@ -144,15 +144,28 @@ fn generate_cio_ra_bin(source_dir: &Path, out_dir: &Path) -> Result<PathBuf, Box
 	let n_recs = i32::try_from(rows.len())
 		.map_err(|_| "CIO_RA.TXT row count does not fit into 32-bit long")?;
 
-	let mut bytes = Vec::with_capacity(3 * std::mem::size_of::<f64>() + std::mem::size_of::<i32>() + rows.len() * 2 * std::mem::size_of::<f64>());
-	bytes.extend_from_slice(&jd_first.to_le_bytes());
-	bytes.extend_from_slice(&jd_last.to_le_bytes());
-	bytes.extend_from_slice(&interval.to_le_bytes());
-	bytes.extend_from_slice(&n_recs.to_le_bytes());
+	// NOVAS reads the file with fread into `double` and `long` variables, thus
+	// the file must have the byte order and the `long` size of the target.
+	// `long` has 64 bits only on 64-bit targets (wasm32 and 32-bit bare-metal
+	// targets use 32 bits).
+	let big_endian = env::var("CARGO_CFG_TARGET_ENDIAN")? == "big";
+	let long_size = if env::var("CARGO_CFG_TARGET_POINTER_WIDTH")? == "64" { 8 } else { 4 };
+	let f64_bytes = |value: f64| if big_endian { value.to_be_bytes() } else { value.to_le_bytes() };
+	let n_recs_bytes = if big_endian {
+		i64::from(n_recs).to_be_bytes()[8 - long_size..].to_vec()
+	} else {
+		i64::from(n_recs).to_le_bytes()[..long_size].to_vec()
+	};
+
+	let mut bytes = Vec::with_capacity(3 * std::mem::size_of::<f64>() + long_size + rows.len() * 2 * std::mem::size_of::<f64>());
+	bytes.extend_from_slice(&f64_bytes(jd_first));
+	bytes.extend_from_slice(&f64_bytes(jd_last));
+	bytes.extend_from_slice(&f64_bytes(interval));
+	bytes.extend_from_slice(&n_recs_bytes);
 
 	for (jd, ra) in rows {
-		bytes.extend_from_slice(&jd.to_le_bytes());
-		bytes.extend_from_slice(&ra.to_le_bytes());
+		bytes.extend_from_slice(&f64_bytes(jd));
+		bytes.extend_from_slice(&f64_bytes(ra));
 	}
 
 	let out_path = out_dir.join("cio_ra.bin");
